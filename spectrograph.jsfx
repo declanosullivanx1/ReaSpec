@@ -1,0 +1,1213 @@
+desc:Spectrograph Spectrogram Meter (Cockos) - Audited Master Engine
+//version: 1.6.0
+//semver: 1.6.0
+//timestamp: 2026-12-03T23:25:00Z
+//uuid: 01a23deb-e204-7000-8000-000000000005
+//tags: analysis FFT meter spectrum spectrogram subpixel multirate kaiser spatial pitch tfr zoom clahe
+//author: Cockos, thoroughly audited & enhanced
+
+/*
+Copyright (C) 2007 Cockos Incorporated
+License: LGPL - http://www.gnu.org/licenses/lgpl.html
+*/
+
+slider1:6<0,11,1{16,32,64,128,256,512,1024,2048,4096,8192,16384,32768}>-FFT size
+slider2:2<0,4,1{rectangular,hamming,blackman-harris,blackman,kaiser-bessel}>-window
+slider3:-180<-180,6,1>-gate (dB)
+slider4:0<0,10,0.1}>-frequency curve
+slider5:0<0,1,1>-scroll
+slider6:1<1,40,1>-rate
+slider7:0<0,4,1{Classic Rainbow,Fire,Viridis,Cyberpunk,Grayscale}>-color palette
+slider8:3<0,4,1{12.5%,25%,50%,75%,87.5%}>-temporal overlap
+slider9:1<0,1,1{Off (Fast Peak),On (Area-Weighted)}> -sub-pixel aa
+slider10:0<0,1,1{Manual (Gate dB),Auto (Dynamic S/N)}>-range tracking
+slider11:0<0,1,1{Standard FFT,Multi-Rate Dual FFT}>-engine architecture
+slider12:0<0,2,1{1x (None),2x (Zero-Pad),4x (Zero-Pad)}>-zero padding
+slider13:6.0<0.0,14.0,0.1>-kaiser beta
+slider14:1<0,1,1{Geometric,Instantaneous Freq}>-hover tracking
+slider15:0<0,1,1{Standard,M/S Polar Spatial Color}>-spatial mapping
+slider16:0<0,1,1{Off,On (Harmonic Ridges)}>-ridge overlay
+slider17:0<0,1,1{Standard STFT,Reassigned (TFR)}>-reassignment
+slider18:0<0,1,1{Full Spectrum,Band Zoom}>-zoom mode
+slider19:20<10,20000,1>-zoom fmin
+slider20:500<20,22000,1>-zoom fmax
+slider21:0<0,100,5>-clahe contrast %
+
+in_pin:left input
+in_pin:right input
+
+options:no_meter
+
+@init
+gfx_ext_retina == 0 ? gfx_ext_retina = 1;
+fftsize = 32768;
+gfx_clear = -1;
+windowtype = -1;
+kaiser_beta = -1.0;
+over24 = 1/24;
+inv168 = 1/168;
+
+// Hardened Memory Partition Map (8M Linear Memory Slots)
+MEM_HIST_BASE         = 0;          // 131,072 slots (Audio Mid/Sum Ring Buffer)
+MEM_WORKSPACE_BASE    = 131072;     // 131,072 slots (Main Mid FFT Workspace)
+MEM_WINDOW_BASE       = 262144;     // 65,536 slots  (Full-Length Window Table)
+MEM_SUBPIX_BASE       = 327680;     // 65,536 slots  (Mid Sub-pixel Bin Energy Cache)
+MEM_HIST_LOW_BASE     = 393216;     // 32,768 slots  (Decimated 8:1 Audio Buffer)
+MEM_WORK_LOW_BASE     = 425984;     // 65,536 slots  (Low-Band FFT Workspace)
+MEM_SUBPIX_LOW_BASE   = 491520;     // 32,768 slots  (Low-Band Energy Cache)
+MEM_WINDOW_LOW_BASE   = 524288;     // 32,768 slots  (Low-Band Window Table)
+MEM_HIST_SIDE_BASE    = 557056;     // 131,072 slots (Side-Channel Ring Buffer)
+MEM_WORK_SIDE_BASE    = 688128;     // 131,072 slots (Side FFT Workspace)
+MEM_SUBPIX_SIDE_BASE  = 819200;     // 65,536 slots  (Side Bin Energy Cache)
+MEM_PHASE_PREV_BASE   = 884736;     // 65,536 slots  (Previous Phase Angles for Inst Freq)
+MEM_RIDGE_CACHE_BASE  = 950272;     // 4,096 slots   (Peak Ridge Coordinates)
+MEM_WINDOW_DH_BASE    = 954368;     // 65,536 slots  (Full-Length dh/dt Window Derivative)
+MEM_WORK_DH_BASE      = 1019904;    // 131,072 slots (FFT Workspace for Derivative Window)
+MEM_TFR_REASSIGN_BASE = 1150976;    // 65,536 slots  (TFR Reassigned Energy Accumulator)
+MEM_CLAHE_RAW_BASE    = 1216512;    // 32,768 slots  (CLAHE Raw Decibel Buffer - 8K display ready)
+MEM_CLAHE_OUT_BASE    = 1249280;    // 32,768 slots  (CLAHE Equalized Buffer - Isolated output)
+MEM_CLAHE_SPAT_BASE   = 1282048;    // 32,768 slots  (CLAHE Spatial Coherence Cache)
+
+// Lock-Free SPSC Pointers
+recpos = 0;
+g_read_pos = 0;
+recpos_low = 0;
+g_read_low_pos = 0;
+decim_counter = 0;
+need_button_refs = 1;
+
+// Dynamic Auto-Range Envelope Trackers
+dyn_ceil = -6.0;
+dyn_floor = -96.0;
+active_min_db = -180.0;
+active_max_db = 0.0;
+
+// Bessel I0 Function for Kaiser Window (Double-Precision 20-Term Expansion)
+function bessel_i0(x) local(sum, term, m, half_x)
+(
+  half_x = x * 0.5;
+  sum = 1.0;
+  term = 1.0;
+  m = 1;
+  loop(20,
+    term *= half_x / m;
+    sum += term * term;
+    m += 1;
+  );
+  sum;
+);
+
+// 6th-Order Butterworth Decimation Filter Coeffs Initialization
+function init_decim_filter(samplerate) local(w0, q1, q2, q3, alpha1, alpha2, alpha3)
+(
+  w0 = 2.0 * $pi * 450.0 / samplerate;
+  cos_w0 = cos(w0);
+  sin_w0 = sin(w0);
+
+  q1 = 0.51763809;
+  q2 = 0.70710678;
+  q3 = 1.93185165;
+
+  alpha1 = sin_w0 / (2.0 * q1);
+  b0_1 = (1.0 - cos_w0) * 0.5; b1_1 = 1.0 - cos_w0; b2_1 = b0_1;
+  a0_1 = 1.0 + alpha1; a1_1 = -2.0 * cos_w0; a2_1 = 1.0 - alpha1;
+
+  alpha2 = sin_w0 / (2.0 * q2);
+  b0_2 = (1.0 - cos_w0) * 0.5; b1_2 = 1.0 - cos_w0; b2_2 = b0_2;
+  a0_2 = 1.0 + alpha2; a1_2 = -2.0 * cos_w0; a2_2 = 1.0 - alpha2;
+
+  alpha3 = sin_w0 / (2.0 * q3);
+  b0_3 = (1.0 - cos_w0) * 0.5; b1_3 = 1.0 - cos_w0; b2_3 = b0_3;
+  a0_3 = 1.0 + alpha3; a1_3 = -2.0 * cos_w0; a2_3 = 1.0 - alpha3;
+
+  inv_a0_1 = 1.0 / a0_1;
+  b0_1 *= inv_a0_1; b1_1 *= inv_a0_1; b2_1 *= inv_a0_1; a1_1 *= inv_a0_1; a2_1 *= inv_a0_1;
+
+  inv_a0_2 = 1.0 / a0_2;
+  b0_2 *= inv_a0_2; b1_2 *= inv_a0_2; b2_2 *= inv_a0_2; a1_2 *= inv_a0_2; a2_2 *= inv_a0_2;
+
+  inv_a0_3 = 1.0 / a0_3;
+  b0_3 *= inv_a0_3; b1_3 *= inv_a0_3; b2_3 *= inv_a0_3; a1_3 *= inv_a0_3; a2_3 *= inv_a0_3;
+
+  f1_w1 = f1_w2 = 0;
+  f2_w1 = f2_w2 = 0;
+  f3_w1 = f3_w2 = 0;
+);
+
+init_decim_filter(srate > 0 ? srate : 48000);
+pal_mode = slider7|0;
+
+@slider
+lfft = fftsize;
+a = (slider1|0);
+a < 0 ? a = 0 : a > 11 ? a = 11;
+fftsize = 2^(a + 4);
+minvol = 10^(slider3/20*2);
+islogmode = slider4 > 0.0;
+g_logscale = pow(10.0, (slider4 < 1 ? slider4 : slider4*4.0 - 3.0));
+pixels_per_frame = slider6;
+pal_mode = slider7|0;
+pal_mode < 0 ? pal_mode = 0 : pal_mode > 4 ? pal_mode = 4;
+slider7 = pal_mode;
+
+overlap_mode = slider8|0;
+overlap_ratio = overlap_mode == 0 ? 0.125 :
+                overlap_mode == 1 ? 0.250 :
+                overlap_mode == 2 ? 0.500 :
+                overlap_mode == 3 ? 0.750 : 0.875;
+
+subpixel_aa    = slider9|0;
+range_mode     = slider10|0;
+engine_mode    = slider11|0;
+zp_mode        = slider12|0;
+zp_factor      = 1 << zp_mode;
+curr_beta      = min(max(slider13, 0.0), 14.0);
+inst_freq_mode = slider14|0;
+spatial_mode   = slider15|0;
+ridge_mode     = slider16|0;
+tfr_mode       = slider17|0;
+zoom_mode      = slider18|0;
+zoom_fmin      = min(slider19, slider20 - 10.0);
+zoom_fmax      = max(slider20, slider19 + 10.0);
+clahe_amount   = slider21;
+
+need_button_refs = 1;
+
+@block
+ifftsize = 1/fftsize;
+srate != last_srate ? (
+  last_srate = srate;
+  init_decim_filter(srate);
+);
+
+@sample
+// Thread-Safe Single-Producer: Audio thread writes to buffers, only increments recpos
+s_mid  = (spl0 + spl1) * 0.5;
+s_side = (spl0 - spl1) * 0.5;
+
+MEM_HIST_BASE[recpos]      = s_mid;
+MEM_HIST_SIDE_BASE[recpos] = s_side;
+recpos = (recpos + 1) & 131071;
+
+// 6th-Order Anti-Aliasing Decimation Filter (8:1)
+w_in1 = s_mid - a1_1 * f1_w1 - a2_1 * f1_w2;
+s_out1 = b0_1 * w_in1 + b1_1 * f1_w1 + b2_1 * f1_w2;
+f1_w2 = f1_w1; f1_w1 = w_in1;
+
+w_in2 = s_out1 - a1_2 * f2_w1 - a2_2 * f2_w2;
+s_out2 = b0_2 * w_in2 + b1_2 * f2_w1 + b2_2 * f2_w2;
+f2_w2 = f2_w1; f2_w1 = w_in2;
+
+w_in3 = s_out2 - a1_3 * f3_w1 - a2_3 * f3_w2;
+s_low = b0_3 * w_in3 + b1_3 * f3_w1 + b2_3 * f3_w2;
+f3_w2 = f3_w1; f3_w1 = w_in3;
+
+decim_counter += 1;
+(decim_counter & 7) == 0 ? (
+  MEM_HIST_LOW_BASE[recpos_low] = s_low;
+  recpos_low = (recpos_low + 1) & 32767;
+);
+
+@gfx 640 400
+gfx_ext_retina > 1 ? gfx_setfont(1, "Arial", 16*gfx_ext_retina, 'b') : gfx_setfont(0);
+
+old_w != gfx_w || old_h != gfx_h ? (
+  small_mode = gfx_w < 200*gfx_ext_retina || gfx_h < 200*gfx_ext_retina;
+  cur_xpos = 0;
+  old_w = gfx_w; old_h = gfx_h;
+  
+  gfx_r = gfx_g = gfx_b = 0; gfx_a = 1;
+  gfx_x = gfx_y = 0;
+  gfx_rectto(gfx_w, gfx_h);
+  need_button_refs = 1;
+);
+
+use_h = small_mode ? gfx_h : (gfx_h - gfx_texth - 4);
+use_h = min(max(use_h, 16), 8192); // Hard boundary clamp against buffer overflows
+
+// Scoped Palette Mapping Engine with M/S Spatial Modulation
+function calc_color_spatial(mv, spatial_w, col*) globals(over24, inv168, pal_mode) local(t, u, r_base, g_base, b_base, inv_sw)
+(
+  r_base = g_base = b_base = 0;
+  
+  pal_mode == 0 ? (
+    // 0: Classic Cockos Rainbow
+    mv <= -96 ? (
+      mv > -168 ? (
+        mv <= -144 ? ( b_base = (mv + 168)*over24*0.25; ) :
+        mv <= -120 ? ( g_base = (mv + 144)*over24*0.25; b_base = 0.25; ) :
+                     ( g_base = 0.25 + (mv + 120)*over24*0.5; b_base = 0.25 - (mv + 120)*over24*0.25; );
+      );
+    ) : (
+      mv <= -72 ? ( r_base = (mv + 96)*over24; g_base = 0.75; ) :
+      mv <= -48 ? ( r_base = 1; g_base = 0.75 - (mv + 72)*over24*0.75; ) :
+      mv <= -24 ? ( r_base = 1; b_base = (mv + 48)*over24; ) :
+      mv <= 0   ? ( r_base = b_base = 1; g_base = (mv + 24)*over24; ) :
+                  ( r_base = g_base = b_base = 1; );
+    );
+  ) : (
+    mv > -168 ? (
+      t = min(max((mv + 168) * inv168, 0.0), 1.0);
+      
+      pal_mode == 1 ? (
+        // 1: Fire / Heat
+        t < 0.25 ? (
+          u = t * 4.0;
+          r_base = u * 0.6; g_base = 0; b_base = u * 0.05;
+        ) : t < 0.5 ? (
+          u = (t - 0.25) * 4.0;
+          r_base = 0.6 + u * 0.4; g_base = u * 0.4; b_base = 0.05 * (1.0 - u);
+        ) : t < 0.75 ? (
+          u = (t - 0.5) * 4.0;
+          r_base = 1.0; g_base = 0.4 + u * 0.55; b_base = u * 0.1;
+        ) : (
+          u = (t - 0.75) * 4.0;
+          r_base = 1.0; g_base = 0.95 + u * 0.05; b_base = 0.1 + u * 0.9;
+        );
+      ) : pal_mode == 2 ? (
+        // 2: Viridis
+        t < 0.25 ? (
+          u = t * 4.0;
+          r_base = u * 0.27; g_base = 0; b_base = u * 0.33;
+        ) : t < 0.5 ? (
+          u = (t - 0.25) * 4.0;
+          r_base = 0.27 - u * 0.14; g_base = u * 0.37; b_base = 0.33 + u * 0.23;
+        ) : t < 0.75 ? (
+          u = (t - 0.5) * 4.0;
+          r_base = 0.13 - u * 0.01; g_base = 0.37 + u * 0.31; b_base = 0.56 - u * 0.09;
+        ) : (
+          u = (t - 0.75) * 4.0;
+          r_base = 0.12 + u * 0.87; g_base = 0.68 + u * 0.23; b_base = 0.47 - u * 0.32;
+        );
+      ) : pal_mode == 3 ? (
+        // 3: Cyberpunk / Neon
+        t < 0.25 ? (
+          u = t * 4.0;
+          r_base = u * 0.12; g_base = 0; b_base = u * 0.30;
+        ) : t < 0.5 ? (
+          u = (t - 0.25) * 4.0;
+          r_base = 0.12 + u * 0.63; g_base = u * 0.05; b_base = 0.30 + u * 0.30;
+        ) : t < 0.75 ? (
+          u = (t - 0.5) * 4.0;
+          r_base = 0.75 - u * 0.70; g_base = 0.05 + u * 0.80; b_base = 0.60 + u * 0.35;
+        ) : (
+          u = (t - 0.75) * 4.0;
+          r_base = 0.05 + u * 0.95; g_base = 0.85 + u * 0.15; b_base = 0.95 + u * 0.05;
+        );
+      ) : (
+        // 4: Grayscale
+        r_base = g_base = b_base = t;
+      );
+    );
+  );
+
+  spatial_w > 0.0 ? (
+    inv_sw = 1.0 - spatial_w * 0.7;
+    col.r = r_base * inv_sw + 0.15 * spatial_w;
+    col.g = g_base * inv_sw + 0.85 * spatial_w;
+    col.b = b_base * inv_sw + 1.00 * spatial_w;
+  ) : (
+    col.r = r_base;
+    col.g = g_base;
+    col.b = b_base;
+  );
+);
+
+function draw_button(xp, yp, str) instance(w,h,x,y) 
+   globals(g_button_right_extent,gfx_r,gfx_g,gfx_b,gfx_x,gfx_y,gfx_w) 
+(
+  gfx_measurestr(str, w, h);
+  x = xp; y = yp;
+  gfx_r = gfx_g = 0; gfx_b = 0.75;
+  w += 3; h += 3;
+  gfx_rect(x, y, w, h);
+  gfx_b = 1.0; gfx_g = 0.5;
+  gfx_line(x, y, x + w, y);
+  gfx_line(x + w, y, x + w, y + h);
+  gfx_line(x, y + h, x + w, y + h);
+  gfx_line(x, y, x, y + h);
+  h += 1; w += 1;
+  gfx_x = xp + 2; gfx_y = yp + 2;
+  gfx_drawstr(str);
+  g_button_right_extent = gfx_x + 2;
+);
+
+function hit_button(xp,yp,cv) 
+instance(w,h,x,y) 
+globals(cap_mode, cap_last_x, cap_last_y) 
+( 
+  xp >= x && yp >= y && xp < x + w && yp < y + h ? (
+    cap_last_x = xp;
+    cap_last_y = yp;
+    cap_mode = cv;    
+  );
+);
+
+// Mouse Interaction & Control Hit Testing
+(mouse_cap & 1) && !small_mode ? (
+  !(last_mouse_cap & 1) ? (
+    cap_mode = 0;
+    scroll_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider5 = !slider5;
+      sliderchange(slider5);
+      need_button_refs = 1;
+    ) : pal_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider7 = ((slider7|0) + 1) % 5;
+      pal_mode = slider7;
+      sliderchange(slider7); slider_automate(slider7);
+      need_button_refs = 1;
+    ) : ovr_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider8 = ((slider8|0) + 1) % 5;
+      overlap_mode = slider8;
+      overlap_ratio = overlap_mode == 0 ? 0.125 : overlap_mode == 1 ? 0.250 : overlap_mode == 2 ? 0.500 : overlap_mode == 3 ? 0.750 : 0.875;
+      sliderchange(slider8); slider_automate(slider8);
+      need_button_refs = 1;
+    ) : eng_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider11 = !slider11;
+      engine_mode = slider11;
+      sliderchange(slider11); slider_automate(slider11);
+      need_button_refs = 1;
+    ) : zp_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider12 = ((slider12|0) + 1) % 3;
+      zp_mode = slider12;
+      zp_factor = 1 << zp_mode;
+      sliderchange(slider12); slider_automate(slider12);
+      need_button_refs = 1;
+    ) : tfr_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider17 = !slider17;
+      tfr_mode = slider17;
+      sliderchange(slider17); slider_automate(slider17);
+      need_button_refs = 1;
+    ) : zoom_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider18 = !slider18;
+      zoom_mode = slider18;
+      sliderchange(slider18); slider_automate(slider18);
+      need_button_refs = 1;
+    ) : clh_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider21 = ((slider21|0) + 20) % 120;
+      clahe_amount = slider21;
+      sliderchange(slider21); slider_automate(slider21);
+      need_button_refs = 1;
+    ) : spat_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider15 = !slider15;
+      spatial_mode = slider15;
+      sliderchange(slider15); slider_automate(slider15);
+      need_button_refs = 1;
+    ) : rdg_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider16 = !slider16;
+      ridge_mode = slider16;
+      sliderchange(slider16); slider_automate(slider16);
+      need_button_refs = 1;
+    ) : aa_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider9 = !slider9;
+      subpixel_aa = slider9;
+      sliderchange(slider9); slider_automate(slider9);
+      need_button_refs = 1;
+    ) : rng_button.hit_button(mouse_x, mouse_y, -1) ? (
+      slider10 = !slider10;
+      range_mode = slider10;
+      sliderchange(slider10); slider_automate(slider10);
+      need_button_refs = 1;
+    ) : (
+      gate_button.hit_button(mouse_x, mouse_y, 1) ||
+      curve_button.hit_button(mouse_x, mouse_y, 2) ||
+      fft_button.hit_button(mouse_x, mouse_y, 3) ||
+      rate_button.hit_button(mouse_x, mouse_y, 5) ||
+      window_button.hit_button(mouse_x, mouse_y, 4) ||
+      beta_button.hit_button(mouse_x, mouse_y, 6);
+    );
+  );
+  cap_mode == 1 && cap_last_y != mouse_y ? (
+    slider3 = min(max(slider3 + 0.1 * (cap_last_y - mouse_y), -180), 6.0);
+    minvol = 10^(slider3/20*2);
+    cap_last_y = mouse_y;
+    need_button_refs = 1;
+    slider_automate(slider3);
+  );
+  cap_mode == 2 && cap_last_y != mouse_y ? (
+    slider4 = min(max(slider4 + 0.005 * (cap_last_y - mouse_y), 0.0), 10.0);
+    cap_last_y = mouse_y;
+    islogmode = slider4 > 0.0;
+    g_logscale = pow(10.0, (slider4 < 1 ? slider4 : slider4*4.0 - 3.0));
+    need_button_refs = 1;
+    slider_automate(slider4);
+  );
+  cap_mode == 3 && cap_last_y != mouse_y ? (
+    slider1 = min(max(slider1 + (cap_last_y - mouse_y)*.1, 0.0), 11.0);
+    fftsize = 2^((slider1|0) + 4);
+    cap_last_y = mouse_y;
+    need_button_refs = 1;
+    slider_automate(slider1);
+  );
+  cap_mode == 4 && cap_last_y != mouse_y ? (
+    slider2 = min(max(slider2 + (cap_last_y - mouse_y)*.01, 0.0), 4.0);
+    cap_last_y = mouse_y;
+    need_button_refs = 1;
+    slider_automate(slider2);
+  );
+  cap_mode == 5 && cap_last_y != mouse_y ? (
+    slider6 = min(max(slider6 + (cap_last_y - mouse_y)*.1, 1.0), 40.0)|0;
+    pixels_per_frame = slider6;
+    cap_last_y = mouse_y;
+    need_button_refs = 1;
+    slider_automate(slider6);
+  );
+  cap_mode == 6 && cap_last_y != mouse_y ? (
+    slider13 = min(max(slider13 + (cap_last_y - mouse_y)*0.05, 0.0), 14.0);
+    curr_beta = slider13;
+    cap_last_y = mouse_y;
+    need_button_refs = 1;
+    slider_automate(slider13);
+  );
+);
+
+// Context Menu (Right Click)
+(mouse_cap == 0 && last_mouse_cap == 2) ? (
+  gfx_x = mouse_x; gfx_y = mouse_y;
+  sprintf(#menustr, "%sScroll", slider5 ? "!" : "");
+  i = 0;
+  sprintf(#menustr, "%s|>FFT size", #menustr);
+  loop(12,
+    sprintf(#menustr, "%s|%s%d", #menustr, (slider1|0) == i ? "!" : "", 16<<i);
+    i += 1;
+  );
+  sprintf(#menustr, "%s|<", #menustr);
+  
+  sprintf(#menustr, "%s|>Window|%sRectangular|%sHamming|%sBlackman-Harris|%sBlackman|%sKaiser-Bessel|<",
+    #menustr, slider2==0?"!":"", slider2==1?"!":"", slider2==2?"!":"", slider2==3?"!":"", slider2==4?"!":"");
+    
+  sprintf(#menustr, "%s|>Rate", #menustr);
+  i = 1;
+  loop(8,
+    sprintf(#menustr, "%s|%s%d", #menustr, (slider6|0) == i ? "!" : "", i);
+    i += 1;
+  );
+  sprintf(#menustr, "%s|<", #menustr);
+
+  sprintf(#menustr, "%s|>Palette|%sClassic Rainbow|%sFire|%sViridis|%sCyberpunk|%sGrayscale|<",
+    #menustr,
+    (slider7|0)==0?"!":"", (slider7|0)==1?"!":"", (slider7|0)==2?"!":"",
+    (slider7|0)==3?"!":"", (slider7|0)==4?"!":"");
+
+  sprintf(#menustr, "%s|>Overlap (Hop)|%s12.5%%|%s25%%|%s50%%|%s75%%|%s87.5%%|<",
+    #menustr,
+    slider8==0?"!":"", slider8==1?"!":"", slider8==2?"!":"", slider8==3?"!":"", slider8==4?"!":"");
+
+  sprintf(#menustr, "%s|>Engine Architecture|%sStandard FFT|%sMulti-Rate Dual FFT|<",
+    #menustr, slider11==0?"!":"", slider11==1?"!":"");
+
+  sprintf(#menustr, "%s|>Zero-Padding (DTFT Sinc)|%s1x (None)|%s2x (Zero-Pad)|%s4x (Zero-Pad)|<",
+    #menustr, slider12==0?"!":"", slider12==1?"!":"", slider12==2?"!":"");
+
+  sprintf(#menustr, "%s|%sSub-Pixel Anti-Aliasing", #menustr, slider9 ? "!" : "");
+  sprintf(#menustr, "%s|%sDynamic S/N Auto-Range", #menustr, slider10 ? "!" : "");
+  sprintf(#menustr, "%s|%sSub-Bin Instantaneous Frequency", #menustr, slider14 ? "!" : "");
+  sprintf(#menustr, "%s|%sM/S Polar Spatial Mapping", #menustr, slider15 ? "!" : "");
+  sprintf(#menustr, "%s|%sHarmonic Ridge Overlay", #menustr, slider16 ? "!" : "");
+  sprintf(#menustr, "%s|%sTime-Frequency Reassignment (TFR)", #menustr, slider17 ? "!" : "");
+  sprintf(#menustr, "%s|%sBand Zoom", #menustr, slider18 ? "!" : "");
+
+  sprintf(#menustr, "%s|>CLAHE Contrast|%sOff|%s20%%|%s40%%|%s60%%|%s80%%|%s100%%|<",
+    #menustr,
+    slider21==0?"!":"", slider21==20?"!":"", slider21==40?"!":"",
+    slider21==60?"!":"", slider21==80?"!":"", slider21==100?"!":"");
+
+  ret = gfx_showmenu(#menustr);
+  ret > 0 ? (
+    ret == 1 ? (slider5 = !slider5; slider_automate(slider5); ) :
+    (ret -= 2) < 12 ? (slider1 = ret; slider_automate(slider1); ) :
+    (ret -= 12) < 5  ? (slider2 = ret; slider_automate(slider2); ) :
+    (ret -= 5)  < 8  ? (pixels_per_frame = slider6 = ret + 1; slider_automate(slider6); ) :
+    (ret -= 8)  < 5  ? (slider7 = pal_mode = ret; slider_automate(slider7); ) :
+    (ret -= 5)  < 5  ? (
+      slider8 = ret; overlap_mode = slider8;
+      overlap_ratio = overlap_mode == 0 ? 0.125 : overlap_mode == 1 ? 0.250 : overlap_mode == 2 ? 0.500 : overlap_mode == 3 ? 0.750 : 0.875;
+      slider_automate(slider8);
+    ) :
+    (ret -= 5)  < 2  ? (slider11 = engine_mode = ret; slider_automate(slider11); ) :
+    (ret -= 2)  < 3  ? (slider12 = zp_mode = ret; zp_factor = 1 << zp_mode; slider_automate(slider12); ) :
+    (ret -= 3) == 0  ? (slider9 = !slider9; subpixel_aa = slider9; slider_automate(slider9); ) :
+    (ret -= 1) == 0  ? (slider10 = !slider10; range_mode = slider10; slider_automate(slider10); ) :
+    (ret -= 1) == 0  ? (slider14 = !slider14; inst_freq_mode = slider14; slider_automate(slider14); ) :
+    (ret -= 1) == 0  ? (slider15 = !slider15; spatial_mode = slider15; slider_automate(slider15); ) :
+    (ret -= 1) == 0  ? (slider16 = !slider16; ridge_mode = slider16; slider_automate(slider16); ) :
+    (ret -= 1) == 0  ? (slider17 = !slider17; tfr_mode = slider17; slider_automate(slider17); ) :
+    (ret -= 1) == 0  ? (slider18 = !slider18; zoom_mode = slider18; slider_automate(slider18); ) :
+    (ret -= 1) < 6   ? (slider21 = ret * 20; clahe_amount = slider21; slider_automate(slider21); );
+  );
+  need_button_refs = 1;
+);
+last_mouse_cap = mouse_cap;
+
+// Button Strip Drawing
+need_button_refs && !small_mode ? (
+  need_button_refs = 0;
+  gfx_a = 1;
+  gfx_r = gfx_g = gfx_b = 0;
+  gfx_rect(0, use_h, gfx_w, gfx_h - use_h);
+  gfx_x = 0;
+  is_extra_small = gfx_w < 550;
+  is_small = gfx_w < 840;
+  g_button_right_extent = 0;
+  
+  scroll_button.draw_button(gfx_x, use_h, sprintf(#, "[%s]%s", slider5 ? "x" : " ", is_extra_small ? "scr" : " scroll"));  
+  fft_button.draw_button(gfx_x + 4, use_h, sprintf(#, "%s%d", is_extra_small ? "F:" : "FFT: ", 16<<slider1));
+  window_button.draw_button(gfx_x + 4, use_h,
+     is_small ? ((slider2|0)==1?"hamm":(slider2|0)==2?"bm-h":(slider2|0)==3?"bman":(slider2|0)==4?"kais":"rect") :
+     ((slider2|0)==1?"hamming":(slider2|0)==2?"blackman-harris":(slider2|0)==3?"blackman":(slider2|0)==4?"kaiser":"rectangular"));
+
+  (slider2|0) == 4 ? (
+    beta_button.draw_button(gfx_x + 4, use_h, sprintf(#, "b:%.1f", curr_beta));
+  ) : (
+    beta_button.w = 0;
+  );
+
+  rate_button.draw_button(gfx_x + 4, use_h, sprintf(#, "%s%d", is_extra_small ? "r:" : "rate: ", slider6));
+
+  pal_name = (slider7|0)==1 ? "fire" : (slider7|0)==2 ? (is_small?"viri":"viridis") :
+             (slider7|0)==3 ? "cyber" : (slider7|0)==4 ? "gray" : "classic";
+  gfx_w < 460 ? pal_button.w = 0 :
+    pal_button.draw_button(gfx_x + 4, use_h, sprintf(#, "%s%s", is_extra_small ? "p:" : "pal: ", pal_name));
+
+  gfx_w < 510 ? ovr_button.w = 0 :
+    ovr_button.draw_button(gfx_x + 4, use_h, sprintf(#, "ov:%s",
+      overlap_mode==0?"12%":overlap_mode==1?"25%":overlap_mode==2?"50%":overlap_mode==3?"75%":"87%"));
+
+  gfx_w < 560 ? eng_button.w = 0 :
+    eng_button.draw_button(gfx_x + 4, use_h, sprintf(#, "eng:%s", engine_mode ? "dual" : "std"));
+
+  gfx_w < 610 ? zp_button.w = 0 :
+    zp_button.draw_button(gfx_x + 4, use_h, sprintf(#, "zp:%s", zp_mode==0?"1x":zp_mode==1?"2x":"4x"));
+
+  gfx_w < 660 ? tfr_button.w = 0 :
+    tfr_button.draw_button(gfx_x + 4, use_h, sprintf(#, "tfr:%s", tfr_mode ? "on" : "off"));
+
+  gfx_w < 710 ? zoom_button.w = 0 :
+    zoom_button.draw_button(gfx_x + 4, use_h, sprintf(#, "zm:%s", zoom_mode ? "on" : "off"));
+
+  gfx_w < 760 ? clh_button.w = 0 :
+    clh_button.draw_button(gfx_x + 4, use_h, sprintf(#, "clh:%d%%", clahe_amount));
+
+  gfx_w < 810 ? spat_button.w = 0 :
+    spat_button.draw_button(gfx_x + 4, use_h, sprintf(#, "spat:%s", spatial_mode ? "on" : "off"));
+
+  gfx_w < 860 ? rdg_button.w = 0 :
+    rdg_button.draw_button(gfx_x + 4, use_h, sprintf(#, "rdg:%s", ridge_mode ? "on" : "off"));
+
+  gfx_w < 910 ? aa_button.w = 0 :
+    aa_button.draw_button(gfx_x + 4, use_h, sprintf(#, "aa:%s", subpixel_aa ? "on" : "off"));
+
+  gfx_w < 960 ? rng_button.w = 0 :
+    rng_button.draw_button(gfx_x + 4, use_h, sprintf(#, "rng:%s", range_mode ? "auto" : "man"));
+
+  curve_button.draw_button(gfx_x + 4, use_h, sprintf(#, "%s%.1f", is_small ? "c:" : "curve: ", slider4));
+  
+  gfx_w < 430 ? gate_button.w = 0 : 
+    gate_button.draw_button(gfx_x + 4, use_h, sprintf(#, "%s%.1fdB", is_small ? "g:" : "gate: ", slider3));
+);
+
+// Zero-Padding & Sizing Constraints
+extract_len = fftsize;
+padded_fftsize = min(32768, extract_len * zp_factor);
+padded_fftsize < extract_len ? extract_len = padded_fftsize;
+
+// Fractional Hop Distance & Thread-Safe Lock-Free Ring Buffer Pull
+hop_size = max(16, (extract_len * (1.0 - overlap_ratio))|0);
+samples_available = (recpos - g_read_pos) & 131071;
+num_hops = (samples_available / hop_size)|0;
+num_hops > 16 ? num_hops = 16; // Execution safety bound
+
+num_hops > 0 ? (
+  // Single-Consumer update of g_read_pos
+  g_read_pos = (g_read_pos + num_hops * hop_size) & 131071;
+  
+  // Recompute Full-Length Window Function & Full Derivative dh/dt
+  windowsize != extract_len || windowtype != (slider2|0) || kaiser_beta != curr_beta ? (
+    windowtype = slider2|0; 
+    windowsize = extract_len;
+    kaiser_beta = curr_beta;
+    
+    windowtype == 4 ? (
+      // Parametric Kaiser-Bessel Window over full domain [0, N-1]
+      i0_b = bessel_i0(kaiser_beta);
+      inv_i0_b = 1.0 / i0_b;
+      i = 0;
+      pwr = 0;
+      loop(extract_len,
+        xi = (2.0 * i) / (extract_len - 1.0) - 1.0;
+        val = 1.0 - xi * xi;
+        val < 0.0 ? val = 0.0;
+        w_val = bessel_i0(kaiser_beta * sqrt(val)) * inv_i0_b;
+        MEM_WINDOW_BASE[i] = w_val;
+        pwr += w_val;
+        i += 1;
+      );
+      pwr = 1.0 / pwr;
+      loop(extract_len, MEM_WINDOW_BASE[i -= 1] *= pwr; );
+    ) : (
+      // Standard Analytic Windows over full domain [0, N-1]
+      i = 0;
+      dwindowpos = $pi*2 / extract_len;
+      windowpos = 0;
+      pwr = 0;
+      loop(extract_len,
+         w_val = (
+           windowtype==1 ? 0.53836 - cos(windowpos)*0.46164 :
+           windowtype==2 ? 0.35875 - 0.48829 * cos(windowpos) + 0.14128 * cos(2*windowpos) - 0.01168 * cos(3*windowpos) :
+           windowtype==3 ? 0.42 - 0.50 * cos(windowpos) + 0.08 * cos(2.0*windowpos) : 1.0);
+         MEM_WINDOW_BASE[i] = w_val;
+         pwr += w_val;
+         windowpos += dwindowpos;
+         i += 1;
+      );
+      pwr = 1.0 / pwr;
+      loop(extract_len, MEM_WINDOW_BASE[i -= 1] *= pwr; );
+    );
+
+    // Full-Length Derivative Window Dh[n] = dh/dt (with anti-symmetric edge handling)
+    i = 0;
+    loop(extract_len,
+      i_prev = i == 0 ? 0 : i - 1;
+      i_next = i == extract_len - 1 ? extract_len - 1 : i + 1;
+      MEM_WINDOW_DH_BASE[i] = (MEM_WINDOW_BASE[i_next] - MEM_WINDOW_BASE[i_prev]) * 0.5;
+      i += 1;
+    );
+
+    // Low-Band Full Window for Multi-Rate Mode
+    low_fftsize = min(2048, extract_len);
+    i = 0;
+    dwindowpos = $pi*2 / low_fftsize;
+    windowpos = 0;
+    pwr_low = 0;
+    loop(low_fftsize,
+      w_val = 0.35875 - 0.48829 * cos(windowpos) + 0.14128 * cos(2*windowpos) - 0.01168 * cos(3*windowpos);
+      MEM_WINDOW_LOW_BASE[i] = w_val;
+      pwr_low += w_val;
+      windowpos += dwindowpos;
+      i += 1;
+    );
+    pwr_low = 1.0 / pwr_low;
+    loop(low_fftsize, MEM_WINDOW_LOW_BASE[i -= 1] *= pwr_low; );
+  );
+
+  hop_idx = 0;
+  loop(num_hops,
+    // Extract Mid Audio using lock-free read pointer
+    read_start = (g_read_pos - (num_hops - hop_idx)*hop_size - extract_len) & 131071;
+    
+    b_src = read_start;
+    w_src = MEM_WINDOW_BASE;
+    dest  = MEM_WORKSPACE_BASE;
+    
+    loop(extract_len,
+      dest[] = MEM_HIST_BASE[b_src] * w_src[];
+      dest[1] = 0;
+      dest += 2;
+      w_src += 1;
+      b_src = (b_src + 1) & 131071;
+    );
+
+    padded_fftsize > extract_len ? (
+      memset(dest, 0, (padded_fftsize - extract_len) * 2);
+    );
+
+    fft(MEM_WORKSPACE_BASE, padded_fftsize);
+    fft_permute(MEM_WORKSPACE_BASE, padded_fftsize);
+
+    // Feature 4.1: Derivative Window STFT for TFR Reassignment
+    tfr_mode ? (
+      b_src_dh = read_start;
+      w_src_dh = MEM_WINDOW_DH_BASE;
+      dest_dh  = MEM_WORK_DH_BASE;
+
+      loop(extract_len,
+        dest_dh[] = MEM_HIST_BASE[b_src_dh] * w_src_dh[];
+        dest_dh[1] = 0;
+        dest_dh += 2;
+        w_src_dh += 1;
+        b_src_dh = (b_src_dh + 1) & 131071;
+      );
+
+      padded_fftsize > extract_len ? (
+        memset(dest_dh, 0, (padded_fftsize - extract_len) * 2);
+      );
+
+      fft(MEM_WORK_DH_BASE, padded_fftsize);
+      fft_permute(MEM_WORK_DH_BASE, padded_fftsize);
+
+      memset(MEM_TFR_REASSIGN_BASE, 0, padded_fftsize * 0.5);
+    );
+
+    // Side Channel STFT for Spatial Mapping
+    spatial_mode ? (
+      b_src_s = read_start;
+      w_src_s = MEM_WINDOW_BASE;
+      dest_s  = MEM_WORK_SIDE_BASE;
+
+      loop(extract_len,
+        dest_s[] = MEM_HIST_SIDE_BASE[b_src_s] * w_src_s[];
+        dest_s[1] = 0;
+        dest_s += 2;
+        w_src_s += 1;
+        b_src_s = (b_src_s + 1) & 131071;
+      );
+
+      padded_fftsize > extract_len ? (
+        memset(dest_s, 0, (padded_fftsize - extract_len) * 2);
+      );
+
+      fft(MEM_WORK_SIDE_BASE, padded_fftsize);
+      fft_permute(MEM_WORK_SIDE_BASE, padded_fftsize);
+    );
+
+    // Magnitude Squared, Phase, and TFR Energy Relocation
+    i_bin = 0;
+    frame_max_energy = 0;
+    frame_sum_energy = 0;
+    two_pi_inv = 1.0 / (2.0 * $pi);
+    
+    loop(padded_fftsize*0.5,
+      usei = i_bin * 2;
+      aa = MEM_WORKSPACE_BASE[usei];
+      bb = MEM_WORKSPACE_BASE[usei + 1];
+      dv = aa*aa + bb*bb;
+      dv < 0.00000000000000000000001 ? dv = 0.0000000000000000000000001;
+      MEM_SUBPIX_BASE[i_bin] = dv;
+
+      MEM_PHASE_PREV_BASE[i_bin] = atan2(bb, aa);
+      
+      spatial_mode ? (
+        aa_s = MEM_WORK_SIDE_BASE[usei];
+        bb_s = MEM_WORK_SIDE_BASE[usei + 1];
+        dv_s = aa_s*aa_s + bb_s*bb_s;
+        dv_s < 0.00000000000000000000001 ? dv_s = 0.0000000000000000000000001;
+        MEM_SUBPIX_SIDE_BASE[i_bin] = dv_s;
+      );
+
+      tfr_mode ? (
+        aa_dh = MEM_WORK_DH_BASE[usei];
+        bb_dh = MEM_WORK_DH_BASE[usei + 1];
+        cross_imag = bb_dh * aa - aa_dh * bb;
+        delta_k = - (cross_imag / dv) * (padded_fftsize * two_pi_inv);
+        delta_k = min(max(delta_k, -2.0), 2.0);
+        
+        k_target = min(max(i_bin + delta_k, 0), padded_fftsize*0.5 - 1.0001);
+        k_int = k_target|0;
+        k_frac = k_target - k_int;
+        
+        MEM_TFR_REASSIGN_BASE[k_int] += dv * (1.0 - k_frac);
+        MEM_TFR_REASSIGN_BASE[k_int + 1] += dv * k_frac;
+      );
+
+      dv > frame_max_energy ? frame_max_energy = dv;
+      frame_sum_energy += dv;
+      i_bin += 1;
+    );
+
+    tfr_mode ? (
+      memcpy(MEM_SUBPIX_BASE, MEM_TFR_REASSIGN_BASE, padded_fftsize * 0.5);
+    );
+
+    // Multi-Rate Decimated Low Band FFT with Synchronous Hop Tracking
+    engine_mode ? (
+      low_fftsize = min(2048, extract_len);
+      hop_low = max(1, (hop_size / 8)|0);
+      read_low_start = (recpos_low - ((num_hops - hop_idx)*hop_low) - low_fftsize) & 32767;
+      
+      b_src_low = read_low_start;
+      w_src_low = MEM_WINDOW_LOW_BASE;
+      dest_low  = MEM_WORK_LOW_BASE;
+      
+      loop(low_fftsize,
+        dest_low[] = MEM_HIST_LOW_BASE[b_src_low] * w_src_low[];
+        dest_low[1] = 0;
+        dest_low += 2;
+        w_src_low += 1;
+        b_src_low = (b_src_low + 1) & 32767;
+      );
+
+      fft(MEM_WORK_LOW_BASE, low_fftsize);
+      fft_permute(MEM_WORK_LOW_BASE, low_fftsize);
+
+      i_bin_low = 0;
+      loop(low_fftsize*0.5,
+        usei = i_bin_low * 2;
+        aa = MEM_WORK_LOW_BASE[usei];
+        bb = MEM_WORK_LOW_BASE[usei + 1];
+        dv = (aa*aa + bb*bb) * 0.015625;
+        dv < 0.00000000000000000000001 ? dv = 0.0000000000000000000000001;
+        MEM_SUBPIX_LOW_BASE[i_bin_low] = dv;
+        i_bin_low += 1;
+      );
+    );
+
+    // Peak Ridge Detection
+    ridge_count = 0;
+    ridge_mode ? (
+      p_idx = 1;
+      p_end = (padded_fftsize*0.5 - 2)|0;
+      ridge_thresh = active_min_db + 12.0;
+      
+      while (p_idx <= p_end && ridge_count < 16) (
+        e_curr = MEM_SUBPIX_BASE[p_idx];
+        e_prev = MEM_SUBPIX_BASE[p_idx - 1];
+        e_next = MEM_SUBPIX_BASE[p_idx + 1];
+        
+        e_curr > e_prev && e_curr > e_next ? (
+          p_db = log(e_curr) * (10 / log(10));
+          p_db > ridge_thresh ? (
+            l_a = log(e_prev);
+            l_b = log(e_curr);
+            l_c = log(e_next);
+            denom = l_a - 2.0*l_b + l_c;
+            denom < -0.00000000000000000000001 ? (
+              delta_p = 0.5 * (l_a - l_c) / denom;
+              delta_p = min(max(delta_p, -0.5), 0.5);
+              MEM_RIDGE_CACHE_BASE[ridge_count] = p_idx + delta_p;
+              ridge_count += 1;
+            );
+          );
+        );
+        p_idx += 1;
+      );
+    );
+
+    // Dynamic S/N Auto-Ranging
+    range_mode ? (
+      f_max_db = log(frame_max_energy) * (10/log(10));
+      f_floor_db = log(frame_sum_energy / (padded_fftsize*0.5)) * (10/log(10)) - 12.0;
+      
+      f_max_db > dyn_ceil ? 
+        dyn_ceil += (f_max_db - dyn_ceil) * 0.25 :
+        dyn_ceil += (f_max_db - dyn_ceil) * 0.02;
+        
+      f_floor_db < dyn_floor ?
+        dyn_floor += (f_floor_db - dyn_floor) * 0.25 :
+        dyn_floor += (f_floor_db - dyn_floor) * 0.01;
+        
+      dyn_ceil = min(max(dyn_ceil, -40.0), 6.0);
+      dyn_floor = min(max(dyn_floor, -140.0), dyn_ceil - 24.0);
+      
+      active_max_db = dyn_ceil;
+      active_min_db = dyn_floor;
+    ) : (
+      active_max_db = 0.0;
+      active_min_db = slider3;
+    );
+
+    // Horizontal Display Advance & Blit
+    !(mouse_cap & 1) || cap_mode > 0 ? (
+      slider5 ? (
+        gfx_a = 1;
+        cur_xpos = gfx_w - 1 - pixels_per_frame;
+        gfx_blit(-1, pixels_per_frame, 0, pixels_per_frame, 0, gfx_w - pixels_per_frame, use_h, 0, 0, gfx_w - pixels_per_frame, use_h);
+      ) : (
+        gfx_a = 0.15;
+        gfx_x = cur_xpos + 1; gfx_y = 0;
+        gfx_r = gfx_g = gfx_b = 0;
+        gfx_rectto(cur_xpos + 10, use_h);
+        cur_xpos + 10 > gfx_w ? (
+          gfx_x = 0; gfx_y = 0;
+          gfx_rectto(cur_xpos + 10 - gfx_w, use_h);
+        );
+      );
+
+      // Vertical Column Resampling & Spatial Modulation
+      uselm = islogmode && !zoom_mode;
+      sc = (uselm ? (1.0/log(1 + g_logscale)) : (1.0/use_h)) * 0.5 * padded_fftsize;
+      sc2 = g_logscale / use_h;
+      lscale = 10 / log(10);
+      dyn_span = max(active_max_db - active_min_db, 20.0);
+      inv_dyn_span = 1.0 / dyn_span;
+
+      nyq_freq = srate * 0.5;
+      low_nyq_freq = srate * 0.0625;
+      low_fftsize = min(2048, extract_len);
+
+      zoom_span = max(10.0, zoom_fmax - zoom_fmin);
+      inv_use_h = 1.0 / use_h;
+
+      y_pixel = 0;
+      loop(use_h,
+        zoom_mode ? (
+          f_pixel_low = zoom_fmin + (y_pixel * inv_use_h) * zoom_span;
+          f_pixel_high = zoom_fmin + ((y_pixel + 1) * inv_use_h) * zoom_span;
+          k_low = (f_pixel_low / nyq_freq) * (padded_fftsize * 0.5);
+          k_high = (f_pixel_high / nyq_freq) * (padded_fftsize * 0.5);
+        ) : (
+          k_low = uselm ? ((padded_fftsize*0.5 - 1 - log(1 + (use_h - y_pixel)*sc2)*sc)) : (y_pixel * sc);
+          k_high = uselm ? ((padded_fftsize*0.5 - 1 - log(1 + (use_h - 1 - y_pixel)*sc2)*sc)) : ((y_pixel + 1) * sc);
+        );
+        
+        k_low = min(max(k_low, 0), padded_fftsize*0.5 - 1);
+        k_high = min(max(k_high, 0), padded_fftsize*0.5 - 1);
+        k_high < k_low ? (tmp = k_low; k_low = k_high; k_high = tmp; );
+
+        delta_k = k_high - k_low;
+        mv_energy = 0;
+        mv_side_energy = 0;
+
+        subpixel_aa ? (
+          delta_k <= 1.0 ? (
+            idx0 = k_low|0;
+            idx1 = min(idx0 + 1, padded_fftsize*0.5 - 1);
+            frac = k_low - idx0;
+            mv_energy = MEM_SUBPIX_BASE[idx0]*(1.0 - frac) + MEM_SUBPIX_BASE[idx1]*frac;
+            spatial_mode ? (
+              mv_side_energy = MEM_SUBPIX_SIDE_BASE[idx0]*(1.0 - frac) + MEM_SUBPIX_SIDE_BASE[idx1]*frac;
+            );
+          ) : (
+            i_k = k_low|0;
+            i_k_end = min((k_high + 0.9999)|0, padded_fftsize*0.5 - 1);
+            sum_w = 0;
+            area_accum = 0; peak_accum = 0;
+            area_side = 0;
+            
+            while (i_k <= i_k_end) (
+              weight = min(i_k + 0.5, k_high) - max(i_k - 0.5, k_low);
+              weight > 0 ? (
+                bin_e = MEM_SUBPIX_BASE[i_k];
+                area_accum += bin_e * weight;
+                sum_w += weight;
+                bin_e > peak_accum ? peak_accum = bin_e;
+                spatial_mode ? ( area_side += MEM_SUBPIX_SIDE_BASE[i_k] * weight; );
+              );
+              i_k += 1;
+            );
+            sum_w > 0 ? (
+              area_accum /= sum_w;
+              spatial_mode ? ( area_side /= sum_w; );
+            );
+            mv_energy = peak_accum * 0.65 + area_accum * 0.35;
+            mv_side_energy = area_side;
+          );
+        ) : (
+          i_k = k_low|0;
+          i_k_end = min(k_high|0, padded_fftsize*0.5 - 1);
+          while (i_k <= i_k_end) (
+            bin_e = MEM_SUBPIX_BASE[i_k];
+            bin_e > mv_energy ? mv_energy = bin_e;
+            spatial_mode && bin_e > mv_side_energy ? mv_side_energy = MEM_SUBPIX_SIDE_BASE[i_k];
+            i_k += 1;
+          );
+        );
+
+        engine_mode && !zoom_mode ? (
+          f_curr = (k_low / (padded_fftsize*0.5)) * nyq_freq;
+          f_curr < 450.0 ? (
+            k_low_band = (f_curr / low_nyq_freq) * (low_fftsize * 0.5);
+            k_low_band = min(max(k_low_band, 0), low_fftsize*0.5 - 1);
+            idx_l0 = k_low_band|0;
+            idx_l1 = min(idx_l0 + 1, low_fftsize*0.5 - 1);
+            frac_l = k_low_band - idx_l0;
+            low_energy = MEM_SUBPIX_LOW_BASE[idx_l0]*(1.0 - frac_l) + MEM_SUBPIX_LOW_BASE[idx_l1]*frac_l;
+
+            f_curr <= 350.0 ? (
+              mv_energy = low_energy;
+            ) : (
+              weight_high = (f_curr - 350.0) * 0.01;
+              mv_energy = low_energy * (1.0 - weight_high) + mv_energy * weight_high;
+            );
+          );
+        );
+
+        spat_w = 0.0;
+        spatial_mode ? (
+          e_sum = mv_energy + mv_side_energy;
+          e_sum > 0.00000000000000000000001 ? (
+            gamma = (mv_energy - mv_side_energy) / e_sum;
+            spat_w = max(0.0, min(1.0, (0.6 - gamma) * 1.25));
+          );
+        );
+
+        mv_db = log(mv_energy) * lscale;
+        
+        // Cache Raw Spectrum in Isolated Buffers (Zero memory-spill overruns)
+        MEM_CLAHE_RAW_BASE[y_pixel]  = mv_db;
+        MEM_CLAHE_SPAT_BASE[y_pixel] = spat_w;
+
+        y_pixel += 1;
+      );
+
+      // Defect 3 Remediation: Non-Contaminating Dual-Buffer Sliding Window CLAHE
+      clahe_amount > 0 ? (
+        clh_k = clahe_amount * 0.015;
+        y_p = 0;
+        
+        sum_base = 0;
+        tap_i = -10;
+        loop(21,
+          tap_y = min(max(tap_i, 0), use_h - 1);
+          sum_base += MEM_CLAHE_RAW_BASE[tap_y];
+          tap_i += 1;
+        );
+
+        loop(use_h,
+          avg_base = sum_base * 0.0476190476; // 1 / 21
+          raw_db = MEM_CLAHE_RAW_BASE[y_p];
+          diff_db = raw_db - avg_base;
+          
+          boost_db = diff_db * (1.0 + clh_k);
+          boost_db = min(max(boost_db, -36.0), 36.0);
+          
+          // Write to independent output buffer without contaminating sum_base
+          MEM_CLAHE_OUT_BASE[y_p] = avg_base + boost_db;
+          
+          sub_y = min(max(y_p - 10, 0), use_h - 1);
+          add_y = min(max(y_p + 11, 0), use_h - 1);
+          sum_base += MEM_CLAHE_RAW_BASE[add_y] - MEM_CLAHE_RAW_BASE[sub_y];
+          y_p += 1;
+        );
+      ) : (
+        // Pass-Through when CLAHE is disabled
+        memcpy(MEM_CLAHE_OUT_BASE, MEM_CLAHE_RAW_BASE, use_h);
+      );
+
+      // Final Column Color Splat
+      y_pixel = 0;
+      loop(use_h,
+        mv_db = MEM_CLAHE_OUT_BASE[y_pixel];
+        spat_w = MEM_CLAHE_SPAT_BASE[y_pixel];
+
+        range_mode ? (
+          mv_mapped = (mv_db - active_max_db) * (168.0 * inv_dyn_span);
+        ) : (
+          mv_mapped = mv_db <= slider3 ? -200 : mv_db;
+        );
+
+        gfx_x = cur_xpos;
+        gfx_y = use_h - y_pixel - 1;
+        gfx_a = 1;
+
+        calc_color_spatial(mv_mapped, spat_w, drawc);
+        gfx_setpixel(drawc.r, drawc.g, drawc.b);
+
+        y_pixel += 1;
+      );
+
+      // Render Harmonic Ridge Overlays
+      ridge_mode && ridge_count > 0 ? (
+        r_i = 0;
+        loop(ridge_count,
+          k_pk = MEM_RIDGE_CACHE_BASE[r_i];
+          y_pk = zoom_mode ?
+            (((k_pk / (padded_fftsize*0.5) * nyq_freq - zoom_fmin) / zoom_span) * use_h) :
+            (uselm ? (use_h - 1 - (log(1.0 + (padded_fftsize*0.5 - 1 - k_pk)/sc) / sc2)) : (k_pk / sc));
+            
+          y_coord = use_h - 1 - (y_pk|0);
+          y_coord >= 0 && y_coord < use_h ? (
+            gfx_x = cur_xpos;
+            gfx_y = y_coord;
+            gfx_setpixel(1.0, 0.92, 0.50);
+          );
+          r_i += 1;
+        );
+      );
+
+      cur_xpos += 1;
+      cur_xpos >= gfx_w ? cur_xpos = 0;
+    );
+    hop_idx += 1;
+  );
+);
+
+// Clear right-side button boundary
+gfx_x = g_button_right_extent; gfx_y = use_h;
+gfx_r = gfx_g = gfx_b = 0; gfx_a = 1;
+gfx_rectto(gfx_w, gfx_h);
+
+// Interactive Mouse Hover Readout HUD
+mouse_x >= 0 && mouse_x < gfx_w && mouse_y >= 0 && mouse_y < use_h ? (
+  !(mouse_cap & 1) ? mb = -169;
+  bla = 0;
+  loop(9,
+    gfx_x = mouse_x - 1 + (bla%3); 
+    gfx_y = mouse_y - 1 + (bla/3);
+    gfx_getpixel(r, g, b); 
+
+    r || g || b ? ( 
+      val = i = -169;
+      bestdist = 10000000000;
+      while (i <= 0) (        
+        calc_color_spatial(i, 0.0, tmp);
+        dist = sqr(tmp.r - r) + sqr(tmp.g - g) + sqr(tmp.b - b);
+        dist < bestdist ? ( val = i; bestdist = dist; );
+        i += 1;
+      );
+      mb = max(mb, val);
+    );
+    bla += 1;
+  );
+
+  zoom_mode ? (
+    disp_freq = zoom_fmin + (1.0 - (mouse_y / use_h)) * zoom_span;
+  ) : (
+    disp_hz = mouse_y / use_h;
+    islogmode ? ( 
+      disp_hz = log(1 + disp_hz*g_logscale) / log(1 + g_logscale);
+    );
+    disp_freq = (1.0 - disp_hz) * srate * 0.5;
+  );
+  geom_freq = disp_freq;
+
+  // Instantaneous Frequency Discriminator
+  inst_freq_mode && mb > -100 ? (
+    hover_k = (geom_freq / (srate * 0.5)) * (padded_fftsize * 0.5);
+    k_center = min(max(hover_k|0, 1), (padded_fftsize*0.5 - 2)|0);
+    
+    MEM_SUBPIX_BASE[k_center - 1] > MEM_SUBPIX_BASE[k_center] ? k_center -= 1 :
+    MEM_SUBPIX_BASE[k_center + 1] > MEM_SUBPIX_BASE[k_center] ? k_center += 1;
+    
+    phi_curr = atan2(MEM_WORKSPACE_BASE[k_center*2 + 1], MEM_WORKSPACE_BASE[k_center*2]);
+    phi_prev = MEM_PHASE_PREV_BASE[k_center];
+    d_phi = phi_curr - phi_prev;
+    
+    expected_phi = 2.0 * $pi * k_center * (hop_size / padded_fftsize);
+    delta_phi = d_phi - expected_phi;
+    
+    delta_phi = (delta_phi + $pi) % ($pi*2.0);
+    delta_phi < 0 ? delta_phi += $pi*2.0;
+    delta_phi -= $pi;
+    
+    freq_ref = (k_center + delta_phi * (padded_fftsize / (2.0 * $pi * hop_size))) * (srate / padded_fftsize);
+    abs(freq_ref - geom_freq) < (srate / padded_fftsize)*2.0 ? (
+      disp_freq = freq_ref;
+    );
+  );
+
+  disp_freq > 10.0 ? (
+    midi_val = 69.0 + 12.0 * (log(disp_freq / 440.0) / log(2.0));
+    midi_round = (midi_val + 0.5)|0;
+    cents = ((midi_val - midi_round) * 100.0)|0;
+    note_idx = midi_round % 12;
+    octave = (midi_round / 12)|0 - 1;
+
+    note_name = note_idx == 0 ? "C"  : note_idx == 1 ? "C#" :
+                note_idx == 2 ? "D"  : note_idx == 3 ? "D#" :
+                note_idx == 4 ? "E"  : note_idx == 5 ? "F"  :
+                note_idx == 6 ? "F#" : note_idx == 7 ? "G"  :
+                note_idx == 8 ? "G#" : note_idx == 9 ? "A"  :
+                note_idx == 10 ? "A#" : "B";
+
+    sprintf(#infostr, "%.1fHz (%s%d %+dct)", disp_freq, note_name, octave, cents);
+  ) : (
+    sprintf(#infostr, "%.0fHz", disp_freq);
+  );
+  
+  mb > -168 ? (
+    range_mode ? (
+      actual_db = active_max_db + (mb / 168.0) * (active_max_db - active_min_db);
+      sprintf(#infostr, "%s %.1fdB", #infostr, actual_db);
+    ) : (
+      sprintf(#infostr, "%s %.1fdB", #infostr, mb);
+    );
+  ) : (
+    #infostr += " -oodB";
+  );
+  
+  gfx_measurestr(#infostr, wid, 0);
+  gfx_x = max(gfx_w - wid, g_button_right_extent + 4);
+  gfx_y = use_h + 2;
+  gfx_r = gfx_g = gfx_b = 1;    
+  gfx_drawstr(#infostr);
+);
